@@ -1,4 +1,8 @@
 import multer from 'multer';
+import crypto from 'crypto';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import { Request, Response, NextFunction } from 'express';
 import { AppError } from '@/utils/errors.js';
 import { ERROR_CODES } from '@insforge/shared-schemas';
@@ -9,6 +13,16 @@ import { appConfig } from '@/infra/config/app.config.js';
 
 // Constants
 const DEFAULT_MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
+const LOCAL_UPLOAD_TEMP_DIR = path.join(os.tmpdir(), 'insforge-storage-uploads');
+
+const localUploadStorage = multer.diskStorage({
+  destination: (_req, _file, callback) => {
+    fs.mkdir(LOCAL_UPLOAD_TEMP_DIR, { recursive: true })
+      .then(() => callback(null, LOCAL_UPLOAD_TEMP_DIR))
+      .catch((error) => callback(error as Error, LOCAL_UPLOAD_TEMP_DIR));
+  },
+  filename: (_req, _file, callback) => callback(null, crypto.randomUUID()),
+});
 
 /**
  * Returns the configured max file size in bytes.
@@ -46,7 +60,10 @@ export const dynamicUploadSingle =
     (req as Request & { _maxFileSizeBytes?: number })._maxFileSizeBytes = maxSize;
 
     const uploader = multer({
-      storage: multer.memoryStorage(),
+      // The local provider writes uploads through a temporary file so media
+      // bytes never accumulate in the Node heap. S3 keeps its existing path;
+      // normal S3 clients use the presigned upload strategy instead.
+      storage: appConfig.storage.s3Bucket ? multer.memoryStorage() : localUploadStorage,
       limits: {
         fileSize: maxSize,
         files: appConfig.server.maxFilesPerField,
@@ -54,6 +71,19 @@ export const dynamicUploadSingle =
     }).single(fieldName);
     uploader(req, res, next);
   };
+
+export async function cleanupTemporaryUpload(file?: Express.Multer.File): Promise<void> {
+  if (!file?.path || file.destination !== LOCAL_UPLOAD_TEMP_DIR) {
+    return;
+  }
+  try {
+    await fs.rm(file.path, { force: true });
+  } catch (error) {
+    logger.warn('Could not remove temporary storage upload', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
 
 /**
  * Express error-handling middleware for multer upload errors.

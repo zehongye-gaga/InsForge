@@ -46,7 +46,7 @@ export function isUnsafeMime(mime: string): boolean {
  * If the detected true type is executable, returns `application/octet-stream`
  * so browsers will always download rather than render the file.
  *
- * @param buffer - The full file buffer (already in memory via multer memoryStorage)
+ * @param buffer - A leading byte sample large enough for magic-byte detection
  * @param clientMime - The MIME type declared by the uploader (untrusted)
  */
 export async function resolveSafeMimeType(buffer: Buffer, clientMime?: string): Promise<string> {

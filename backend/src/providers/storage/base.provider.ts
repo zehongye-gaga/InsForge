@@ -37,6 +37,17 @@ export class ObjectNotFoundError extends Error {
 }
 
 /**
+ * Thrown when a requested byte range cannot be satisfied by the object.
+ * Routes map this provider-neutral error to HTTP 416.
+ */
+export class InvalidObjectRangeError extends Error {
+  constructor(message = 'Requested range is not satisfiable') {
+    super(message);
+    this.name = 'InvalidObjectRangeError';
+  }
+}
+
+/**
  * Storage provider interface
  * Defines the contract that all storage providers must implement
  */

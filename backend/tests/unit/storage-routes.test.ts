@@ -10,8 +10,6 @@ const storageMocks = vi.hoisted(() => ({
   getObject: vi.fn(),
   objectIsVisible: vi.fn(),
   deleteObjects: vi.fn(),
-  // Default undefined return keeps existing tests on the buffered local path.
-  isS3Provider: vi.fn(),
   getProvider: vi.fn(),
 }));
 
@@ -400,6 +398,7 @@ describe('Storage routes', () => {
   });
 
   test('direct download route applies read-time defense for unsafe MIME types', async () => {
+    const { Readable } = await import('stream');
     vi.resetModules();
     storageMocks.getObjectMetadataVisible.mockResolvedValue({
       mime_type: 'text/html',
@@ -410,10 +409,15 @@ describe('Storage routes', () => {
       method: 'direct',
       url: 'http://localhost:7130/api/storage/buckets/product-images/objects/products/prod_123/main.html',
     });
-    storageMocks.getObject.mockResolvedValue({
-      file: Buffer.from('<html><script>alert(1)</script></html>'),
-      metadata: { mimeType: 'text/html' },
+    storageMocks.getProvider.mockReturnValue({
+      getObjectStream: vi.fn().mockResolvedValue({
+        body: Readable.from([Buffer.from('<html><script>alert(1)</script></html>')]),
+        size: 38,
+        etag: 'unsafe-html',
+        lastModified: new Date(),
+      }),
     });
+    storageMocks.isBucketPublic.mockResolvedValue(true);
 
     const { storageRouter } = await import('../../src/api/routes/storage/index.routes.js');
     const app = express();
@@ -464,7 +468,7 @@ describe('Storage routes', () => {
       request.end();
     });
 
-  const startProxyModeServer = async () => {
+  const startStreamServer = async () => {
     vi.resetModules();
     storageMocks.getObjectMetadataVisible.mockResolvedValue({
       mime_type: 'image/png',
@@ -476,8 +480,6 @@ describe('Storage routes', () => {
       method: 'direct',
       url: 'http://localhost:7130/api/storage/buckets/photos/objects/pic.png',
     });
-    storageMocks.isS3Provider.mockReturnValue(true);
-
     const { storageRouter } = await import('../../src/api/routes/storage/index.routes.js');
     const app = express();
     app.use('/api/storage', storageRouter);
@@ -493,7 +495,7 @@ describe('Storage routes', () => {
     return address.port;
   };
 
-  test('proxy-mode download streams the full object with 200 and length headers', async () => {
+  test('provider download streams the full object with 200 and length headers', async () => {
     const { Readable } = await import('stream');
     const getObjectStream = vi.fn().mockResolvedValue({
       body: Readable.from([Buffer.from('0123456789')]),
@@ -505,7 +507,7 @@ describe('Storage routes', () => {
     storageMocks.getProvider.mockReturnValue({ getObjectStream });
     storageMocks.isBucketPublic.mockResolvedValue(false);
 
-    const port = await startProxyModeServer();
+    const port = await startStreamServer();
     const { response, body } = await rawGet(port, '/api/storage/buckets/photos/objects/pic.png');
 
     expect(response.statusCode).toBe(200);
@@ -520,7 +522,7 @@ describe('Storage routes', () => {
     expect(storageMocks.getObject).not.toHaveBeenCalled();
   });
 
-  test('proxy-mode download honors Range with 206 and Content-Range passthrough', async () => {
+  test('provider download honors Range with 206 and Content-Range passthrough', async () => {
     const { Readable } = await import('stream');
     const getObjectStream = vi.fn().mockResolvedValue({
       body: Readable.from([Buffer.from('0123')]),
@@ -533,7 +535,7 @@ describe('Storage routes', () => {
     storageMocks.getProvider.mockReturnValue({ getObjectStream });
     storageMocks.isBucketPublic.mockResolvedValue(true);
 
-    const port = await startProxyModeServer();
+    const port = await startStreamServer();
     const { response, body } = await rawGet(port, '/api/storage/buckets/photos/objects/pic.png', {
       Range: 'bytes=0-3',
     });
@@ -547,7 +549,7 @@ describe('Storage routes', () => {
     expect(getObjectStream).toHaveBeenCalledWith('photos', 'pic.png', { range: 'bytes=0-3' });
   });
 
-  test('proxy-mode download maps InvalidRange to 416 with the full size', async () => {
+  test('provider download maps InvalidRange to 416 with the full size', async () => {
     const getObjectStream = vi.fn().mockRejectedValue(
       Object.assign(new Error('range'), {
         name: 'InvalidRange',
@@ -556,7 +558,7 @@ describe('Storage routes', () => {
     );
     storageMocks.getProvider.mockReturnValue({ getObjectStream });
 
-    const port = await startProxyModeServer();
+    const port = await startStreamServer();
     const { response } = await rawGet(port, '/api/storage/buckets/photos/objects/pic.png', {
       Range: 'bytes=100-200',
     });
@@ -565,9 +567,9 @@ describe('Storage routes', () => {
     expect(response.headers['content-range']).toBe('bytes */10');
   });
 
-  test('proxy-mode download returns 404 when the blob is missing behind the metadata row', async () => {
-    const port = await startProxyModeServer();
-    // Import AFTER startProxyModeServer's vi.resetModules() so the error
+  test('provider download returns 404 when the blob is missing behind the metadata row', async () => {
+    const port = await startStreamServer();
+    // Import AFTER startStreamServer's vi.resetModules() so the error
     // class comes from the same module registry the route checks instanceof
     // against.
     const { ObjectNotFoundError } = await import('../../src/providers/storage/base.provider.js');

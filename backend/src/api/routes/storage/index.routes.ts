@@ -4,7 +4,12 @@ import { AppError } from '@/utils/errors.js';
 import { StorageService } from '@/services/storage/storage.service.js';
 import { StorageConfigService } from '@/services/storage/storage-config.service.js';
 import { successResponse } from '@/utils/response.js';
-import { dynamicUploadSingle, handleUploadError } from '@/api/middlewares/upload.js';
+import {
+  cleanupTemporaryUpload,
+  dynamicUploadSingle,
+  handleUploadError,
+} from '@/api/middlewares/upload.js';
+import fs from 'fs/promises';
 import {
   ERROR_CODES,
   createBucketRequestSchema,
@@ -31,9 +36,20 @@ const storageConfigService = StorageConfigService.getInstance();
 const s3AccessKeyService = S3AccessKeyService.getInstance();
 
 const enforceSafeMimeType = async (file: Express.Multer.File) => {
-  if (!file.buffer) {
+  let probe = file.buffer;
+  if (!probe && file.path) {
+    const handle = await fs.open(file.path, 'r');
+    try {
+      const buffer = Buffer.alloc(Math.min(Math.max(file.size, 1), 8192));
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      probe = buffer.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  }
+  if (!probe) {
     throw new AppError(
-      'In-memory buffer required for MIME validation',
+      'Upload bytes are unavailable for MIME validation',
       500,
       ERROR_CODES.INTERNAL_ERROR
     );
@@ -41,7 +57,7 @@ const enforceSafeMimeType = async (file: Express.Multer.File) => {
   // Magic-byte MIME detection: override client-supplied mimetype with the
   // true detected type. Executable types (HTML, SVG, JS) are normalised to
   // application/octet-stream before the metadata is written to the DB.
-  file.mimetype = await resolveSafeMimeType(file.buffer, file.mimetype);
+  file.mimetype = await resolveSafeMimeType(probe, file.mimetype);
 };
 
 // Middleware to conditionally apply authentication based on bucket visibility.
@@ -358,6 +374,8 @@ router.put(
       } else {
         next(error);
       }
+    } finally {
+      await cleanupTemporaryUpload(req.file);
     }
   }
 );
@@ -419,6 +437,8 @@ router.post(
       } else {
         next(error);
       }
+    } finally {
+      await cleanupTemporaryUpload(req.file);
     }
   }
 );
@@ -522,11 +542,9 @@ router.post(
   downloadStrategyHandler
 );
 
-// Proxy-mode download: stream object bytes from the S3 backend through this
-// route instead of buffering — gateway-uploaded objects can be multi-GB.
-// Handles Range requests (206/416) so media seeking works. Only used when the
-// provider is S3; the local provider keeps the buffered path in the route.
-const streamS3ObjectDownload = async (
+// Stream object bytes through the active provider without buffering. Handles
+// Range requests (206/416) so media seeking works for local and remote stores.
+const streamObjectDownload = async (
   req: Request,
   res: Response,
   bucketName: string,
@@ -537,9 +555,8 @@ const streamS3ObjectDownload = async (
   const provider = storageService.getProvider();
   const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
 
-  // Resolve bucket visibility BEFORE opening the upstream stream: this is a
-  // DB query, and a failure here after getObjectStream would leak the open
-  // S3 socket (no close handler is attached until after the headers below).
+  // Resolve bucket visibility before opening the provider stream so an auth
+  // failure cannot leave a file descriptor or upstream socket open.
   const isPublic = await storageService.isBucketPublic(bucketName);
 
   let result;
@@ -547,7 +564,11 @@ const streamS3ObjectDownload = async (
     result = await provider.getObjectStream(bucketName, objectKey, { range: rangeHeader });
   } catch (error) {
     const err = error as { name?: string; $metadata?: { httpStatusCode?: number } };
-    if (err?.name === 'InvalidRange' || err?.$metadata?.httpStatusCode === 416) {
+    if (
+      err?.name === 'InvalidRange' ||
+      err?.name === 'InvalidObjectRangeError' ||
+      err?.$metadata?.httpStatusCode === 416
+    ) {
       res.status(416);
       res.setHeader('Content-Range', `bytes */${metadataRow.size}`);
       res.end();
@@ -590,7 +611,7 @@ const streamS3ObjectDownload = async (
   // the client sees a truncated transfer instead of a silent success.
   res.on('close', () => result.body.destroy());
   result.body.on('error', (error: Error) => {
-    logger.error('Proxy-mode object stream failed mid-transfer', {
+    logger.error('Object stream failed mid-transfer', {
       bucket: bucketName,
       key: objectKey,
       error: error.message,
@@ -636,37 +657,7 @@ router.get(
         return res.redirect(strategy.url);
       }
 
-      // Direct strategy + S3 provider = proxy mode: stream instead of buffer.
-      if (storageService.isS3Provider()) {
-        return await streamS3ObjectDownload(req, res, bucketName, objectKey, metadataRow);
-      }
-
-      const result = await storageService.getObject(
-        authReq.user,
-        bucketName,
-        objectKey,
-        !!authReq.hasApiKey,
-        metadataRow
-      );
-      if (!result) {
-        throw new AppError('Object not found', 404, ERROR_CODES.STORAGE_NOT_FOUND);
-      }
-
-      const { file, metadata } = result;
-
-      // Set appropriate headers
-      const responseMime = metadata.mimeType || 'application/octet-stream';
-      res.setHeader('Content-Type', responseMime);
-      res.setHeader('Content-Length', file.length.toString());
-      // Defence-in-depth: even if a legacy upload somehow stored an executable
-      // MIME type, force the browser to download rather than render it inline.
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      if (isUnsafeMime(responseMime)) {
-        res.setHeader('Content-Disposition', 'attachment');
-      }
-
-      // Send object content
-      res.send(file);
+      return await streamObjectDownload(req, res, bucketName, objectKey, metadataRow);
     } catch (error) {
       if (error instanceof Error && error.message.includes('Invalid')) {
         next(new AppError(error.message, 400, ERROR_CODES.STORAGE_INVALID_PARAMETER));

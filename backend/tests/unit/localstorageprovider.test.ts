@@ -2,6 +2,8 @@ import { LocalStorageProvider } from '../../src/providers/storage/local.provider
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs/promises';
 import * as path from 'path';
+import { Readable } from 'stream';
+import { InvalidObjectRangeError } from '../../src/providers/storage/base.provider.ts';
 
 vi.mock('fs/promises', async () => {
   const actual = await vi.importActual<typeof import('fs/promises')>('fs/promises');
@@ -123,6 +125,95 @@ describe('LocalStorageProvider - putObject etag', () => {
     const a = await provider.putObject('etagBucket', 'k', makeFile(Buffer.from('v1')));
     const b = await provider.putObject('etagBucket', 'k', makeFile(Buffer.from('v2')));
     expect(a.etag).not.toBe(b.etag);
+  });
+
+  it('stores a disk-backed Multer upload without requiring file.buffer', async () => {
+    const uploadPath = path.join(baseDir, 'temporary-upload.bin');
+    await fs.writeFile(uploadPath, Buffer.from('disk-backed'));
+    const file = {
+      buffer: undefined,
+      path: uploadPath,
+      mimetype: 'application/octet-stream',
+      originalname: 'x.bin',
+      size: 11,
+      fieldname: 'file',
+      encoding: '7bit',
+      stream: undefined as never,
+      destination: baseDir,
+      filename: 'temporary-upload.bin',
+    } as unknown as Express.Multer.File;
+
+    const { etag } = await provider.putObject('etagBucket', 'disk.bin', file);
+
+    expect(etag).toBe('670b2fb42f03537549c72296abe6a21e');
+    expect(await fs.readFile(path.join(baseDir, 'etagBucket', 'disk.bin'), 'utf8')).toBe(
+      'disk-backed'
+    );
+  });
+});
+
+describe('LocalStorageProvider - streaming', () => {
+  const baseDir = path.join(__dirname, 'test-storage-streaming');
+  let provider: LocalStorageProvider;
+
+  beforeEach(async () => {
+    provider = new LocalStorageProvider(baseDir);
+    await provider.initialize();
+    await provider.createBucket('media');
+    await provider.putObjectStream('media', 'clip.bin', Readable.from(['0123456789']), {
+      contentLength: 10,
+    });
+  });
+
+  afterEach(async () => {
+    await fs.rm(baseDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  const readBody = async (body: Readable): Promise<string> => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of body) {
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks).toString();
+  };
+
+  it('streams the full object', async () => {
+    const result = await provider.getObjectStream('media', 'clip.bin');
+    expect(result.size).toBe(10);
+    expect(result.contentRange).toBeUndefined();
+    expect(await readBody(result.body)).toBe('0123456789');
+  });
+
+  it.each([
+    ['bytes=2-5', '2345', 'bytes 2-5/10'],
+    ['bytes=7-', '789', 'bytes 7-9/10'],
+    ['bytes=-3', '789', 'bytes 7-9/10'],
+    ['bytes=8-99', '89', 'bytes 8-9/10'],
+  ])('streams range %s', async (range, expected, contentRange) => {
+    const result = await provider.getObjectStream('media', 'clip.bin', { range });
+    expect(result.size).toBe(expected.length);
+    expect(result.contentRange).toBe(contentRange);
+    expect(await readBody(result.body)).toBe(expected);
+  });
+
+  it.each(['bytes=10-', 'bytes=8-2', 'bytes=-0', 'bytes=0-1,4-5', 'not-a-range'])(
+    'rejects unsatisfiable or unsupported range %s',
+    async (range) => {
+      await expect(provider.getObjectStream('media', 'clip.bin', { range })).rejects.toBeInstanceOf(
+        InvalidObjectRangeError
+      );
+    }
+  );
+
+  it('computes verification hashes without changing the stored object', async () => {
+    const result = await provider.verifyObjectExists('media', 'clip.bin');
+    expect(result).toEqual({
+      exists: true,
+      size: 10,
+      etag: '781e5e245d69b566979b86e28d23f2c7',
+    });
+    expect(await fs.readFile(path.join(baseDir, 'media', 'clip.bin'), 'utf8')).toBe('0123456789');
   });
 });
 

@@ -1,11 +1,16 @@
 import crypto from 'crypto';
+import { createReadStream, createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
+import { Readable, Transform } from 'stream';
+import { pipeline } from 'stream/promises';
 import {
   StorageProvider,
   ObjectMetadata,
   GetObjectResult,
   DeleteObjectsResult,
+  InvalidObjectRangeError,
+  ObjectNotFoundError,
 } from './base.provider.js';
 import { getApiBaseUrl } from '@/utils/environment.js';
 import { AppError } from '@/utils/errors.js';
@@ -57,12 +62,16 @@ export class LocalStorageProvider implements StorageProvider {
     key: string,
     file: Express.Multer.File
   ): Promise<{ etag: string }> {
-    const filePath = this.getFilePath(bucket, key);
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, file.buffer);
-    // Match S3 single-part etag semantics so downstream URL cache-busting
-    // works identically across providers: same bytes → same etag → same URL.
-    return { etag: crypto.createHash('md5').update(file.buffer).digest('hex') };
+    const source = file.path
+      ? createReadStream(file.path)
+      : file.buffer
+        ? Readable.from([file.buffer])
+        : null;
+    if (!source) {
+      throw new Error('Upload has neither a temporary file nor an in-memory buffer');
+    }
+    const result = await this.writeObjectStream(bucket, key, source);
+    return { etag: result.etag };
   }
 
   async getObject(bucket: string, key: string): Promise<Buffer | null> {
@@ -192,8 +201,7 @@ export class LocalStorageProvider implements StorageProvider {
     try {
       const filePath = this.getFilePath(bucket, key);
       const stat = await fs.stat(filePath);
-      const buf = await fs.readFile(filePath);
-      const etag = crypto.createHash('md5').update(buf).digest('hex');
+      const etag = await this.hashFile(filePath);
       return { exists: true, size: stat.size, etag };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -204,8 +212,150 @@ export class LocalStorageProvider implements StorageProvider {
   }
 
   // ==========================================================================
-  // S3 Protocol extensions — not supported on the local filesystem backend.
-  // Callers should check StorageService.isS3Provider() before invoking these.
+  // Provider-neutral streaming operations.
+  // ==========================================================================
+
+  async putObjectStream(
+    bucket: string,
+    key: string,
+    body: Readable,
+    _opts: { contentType?: string; contentLength?: number }
+  ): Promise<{ etag: string; size: number }> {
+    return this.writeObjectStream(bucket, key, body);
+  }
+
+  async headObject(bucket: string, key: string): Promise<ObjectMetadata | null> {
+    try {
+      const stat = await fs.stat(this.getFilePath(bucket, key));
+      if (!stat.isFile()) {
+        return null;
+      }
+      return {
+        size: stat.size,
+        etag: this.statEtag(stat.size, stat.mtimeMs),
+        lastModified: stat.mtime,
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async getObjectStream(
+    bucket: string,
+    key: string,
+    opts?: { range?: string }
+  ): Promise<GetObjectResult> {
+    const filePath = this.getFilePath(bucket, key);
+    let stat;
+    try {
+      stat = await fs.stat(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new ObjectNotFoundError();
+      }
+      throw error;
+    }
+    if (!stat.isFile()) {
+      throw new ObjectNotFoundError();
+    }
+
+    const range = this.parseRange(opts?.range, stat.size);
+    const body =
+      stat.size === 0
+        ? Readable.from([])
+        : createReadStream(filePath, range ? { start: range.start, end: range.end } : undefined);
+    return {
+      body,
+      size: range ? range.end - range.start + 1 : stat.size,
+      etag: this.statEtag(stat.size, stat.mtimeMs),
+      lastModified: stat.mtime,
+      contentRange: range ? `bytes ${range.start}-${range.end}/${stat.size}` : undefined,
+    };
+  }
+
+  private async writeObjectStream(
+    bucket: string,
+    key: string,
+    body: Readable
+  ): Promise<{ etag: string; size: number }> {
+    const filePath = this.getFilePath(bucket, key);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    const temporaryPath = `${filePath}.upload-${crypto.randomUUID()}`;
+    const hash = crypto.createHash('md5');
+    let size = 0;
+    const meter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk);
+        size += chunk.length;
+        callback(null, chunk);
+      },
+    });
+
+    try {
+      await pipeline(body, meter, createWriteStream(temporaryPath, { flags: 'wx' }));
+      await fs.rename(temporaryPath, filePath);
+      return { etag: hash.digest('hex'), size };
+    } catch (error) {
+      await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async hashFile(filePath: string): Promise<string> {
+    const hash = crypto.createHash('md5');
+    for await (const chunk of createReadStream(filePath)) {
+      hash.update(chunk as Buffer);
+    }
+    return hash.digest('hex');
+  }
+
+  private statEtag(size: number, mtimeMs: number): string {
+    return crypto.createHash('sha256').update(`${size}:${mtimeMs}`).digest('hex');
+  }
+
+  private parseRange(
+    value: string | undefined,
+    totalSize: number
+  ): { start: number; end: number } | null {
+    if (!value) {
+      return null;
+    }
+    const match = /^bytes=(\d*)-(\d*)$/.exec(value.trim());
+    if (!match || totalSize === 0 || (!match[1] && !match[2])) {
+      throw new InvalidObjectRangeError();
+    }
+
+    let start: number;
+    let end: number;
+    if (!match[1]) {
+      const suffixLength = Number(match[2]);
+      if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+        throw new InvalidObjectRangeError();
+      }
+      start = Math.max(0, totalSize - suffixLength);
+      end = totalSize - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] ? Number(match[2]) : totalSize - 1;
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        start < 0 ||
+        start >= totalSize ||
+        end < start
+      ) {
+        throw new InvalidObjectRangeError();
+      }
+      end = Math.min(end, totalSize - 1);
+    }
+    return { start, end };
+  }
+
+  // ==========================================================================
+  // Multipart/copy S3 protocol operations remain unavailable locally.
   // ==========================================================================
 
   private notImplemented(op: string): never {
@@ -220,17 +370,8 @@ export class LocalStorageProvider implements StorageProvider {
   // These stubs throw synchronously; declaring them as non-async Promise
   // returns keeps the interface shape without tripping require-await, and the
   // thrown AppError surfaces to the caller the same way as any async reject.
-  putObjectStream(): Promise<{ etag: string; size: number }> {
-    this.notImplemented('PutObject/streaming');
-  }
-  headObject(): Promise<ObjectMetadata | null> {
-    this.notImplemented('HeadObject');
-  }
   copyObject(): Promise<{ etag: string; lastModified: Date }> {
     this.notImplemented('CopyObject');
-  }
-  getObjectStream(): Promise<GetObjectResult> {
-    this.notImplemented('GetObject/streaming');
   }
   createMultipartUpload(): Promise<{ uploadId: string }> {
     this.notImplemented('CreateMultipartUpload');
